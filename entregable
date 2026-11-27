@@ -1,0 +1,129 @@
+ENTREGABLE – Spring Boot con JPA: relación muchos a muchos (Categoría – Producto)
+==================================================================================
+
+PASO 1. ¿Cómo afectará JPA a la base de datos? ¿Qué tabla creará y qué columnas tendrá?
+--------------------------------------------------------------------------------------
+Department es una @Entity con @Table(name="Categorias"), así que Hibernate crea
+(con ddl-auto=update) la tabla de categorías, que en PostgreSQL queda como
+categorias (Spring convierte los nombres a minúsculas y snake_case):
+
+  categorias
+    id             varchar(255)  PRIMARY KEY  (UUID generado por JPA)
+    nombre         varchar(255)
+    descripcion    varchar(255)
+    tipo           varchar(255)
+    icono          varchar(255)
+    imagen_navbar  varchar(255)
+
+La relación @ManyToMany no se puede guardar como una columna en categorias ni
+en producto, porque una categoría tiene muchos productos y un producto puede
+estar en muchas categorías. Por eso @JoinTable le indica a JPA que cree una
+TABLA INTERMEDIA (tabla de unión):
+
+  producto_deparments
+    product_id      varchar(255)  FOREIGN KEY -> categorias(id)
+    deparments_id   varchar(255)  FOREIGN KEY -> producto(id)
+    PRIMARY KEY (product_id, deparments_id)
+
+Cada renglón de producto_deparments representa una asociación "esta categoría
+contiene este producto". La clave primaria compuesta evita que la misma pareja
+se repita (Hibernate la crea así porque la colección es un Set).
+
+Detalle importante: Department es el lado PROPIETARIO de la relación (es el que
+tiene @JoinTable). En @JoinTable, joinColumns siempre apunta a la entidad
+propietaria y inverseJoinColumns a la otra. Por eso:
+  - joinColumns = product_id        -> en realidad guarda el id de la CATEGORÍA.
+  - inverseJoinColumns = deparments_id -> en realidad guarda el id del PRODUCTO.
+Los nombres de las columnas quedaron invertidos respecto a lo que contienen.
+Funciona igual, pero se leería mejor como
+joinColumns = @JoinColumn(name = "department_id") e
+inverseJoinColumns = @JoinColumn(name = "product_id").
+
+Las tablas producto, comentarios e imagenes no cambian: la asociación con
+categorías vive solo en la tabla de unión, no como columna en producto.
+
+
+PASO 2. ¿Qué significa @JsonIgnore y por qué se usa en Producto?
+---------------------------------------------------------------
+@JsonIgnore es una anotación de Jackson (la librería que Spring usa para
+convertir objetos Java a JSON y viceversa). Indica que ese atributo se debe
+ignorar: no se escribe en el JSON de respuesta y tampoco se lee del JSON que
+envía el cliente.
+
+Se usa en Producto.deparments para evitar un ciclo infinito al serializar:
+  - Department tiene Set<Producto> productos.
+  - Producto tiene Set<Department> deparments.
+Si las dos se convirtieran a JSON, al imprimir una categoría Jackson
+imprimiría sus productos, luego las categorías de cada producto, luego los
+productos de esas categorías, y así sin fin, hasta lanzar un
+StackOverflowError o un error de "Infinite recursion".
+
+Con @JsonIgnore en Producto, la relación solo se recorre en un sentido:
+GET /categorias muestra cada categoría con sus productos, pero cada producto ya
+no vuelve a mostrar sus categorías. Para consultar las categorías de un
+producto existe un endpoint aparte: GET /categoria/producto/{productId}.
+
+Además, como Producto es el lado inverso (mappedBy = "productos"), aunque el
+cliente mandara categorías en el JSON de un producto JPA no las guardaría;
+ignorarlas en el JSON evita confusiones.
+
+
+PASO 3. Endpoint addProductoCategoria/{productId}/{categoriaId}
+---------------------------------------------------------------
+¿Cuál crees que es su función?
+  Asocia un producto que ya existe con una categoría que ya existe, es decir,
+  crea un renglón en la tabla producto_deparments.
+  1. Busca el producto con repoProducto.findById(productId).
+  2. Busca la categoría con repo.findById(categoriaId).
+  3. Si los dos existen, agrega el producto al Set productos de la categoría:
+     d.get().getProductos().add(p.get()).
+  4. Guarda la categoría con repo.save(...). Como Department es el lado
+     propietario, al guardarla Hibernate inserta la pareja
+     (id de categoría, id de producto) en la tabla de unión.
+  5. Devuelve la categoría con su lista de productos actualizada.
+  La asociación se hace del lado de la categoría porque es el lado dueño de la
+  relación: si solo se agregara la categoría al Set del producto (lado inverso),
+  JPA no escribiría nada en la tabla de unión.
+
+  Observación: si la categoría no existe, d.get() lanza
+  NoSuchElementException y la respuesta es un error 500. Si el producto no
+  existe, guarda la categoría sin cambios y no avisa. Lo correcto sería
+  responder 404 en ambos casos.
+
+¿Por qué se declaran dos repositorios (categoriaRepo y productoRepo)?
+  Porque el endpoint trabaja con dos entidades distintas y cada repositorio de
+  Spring Data JPA solo administra un tipo de entidad:
+  - categoriaRepo (JpaRepository<Department, String>) busca y guarda
+    categorías.
+  - productoRepo (JpaRepository<Producto, String>) busca productos.
+  CategoriaController necesita productoRepo para obtener el producto real desde
+  la base de datos a partir de su id; así la relación se arma con entidades
+  administradas por JPA y no con datos que envía el cliente. También lo usa en
+  GET /categoria/producto/{productId}.
+
+
+PASO 4. Pruebas de la aplicación
+--------------------------------
+1. Tablas creadas al iniciar la aplicación (psql -h db -U chochos -d chochos,
+   comando \dt): producto, comentarios, imagenes, categorias y
+   producto_deparments. Con \d producto_deparments se ven las columnas
+   product_id y deparments_id, las dos de tipo varchar, con llave foránea a
+   categorias y a producto respectivamente.
+
+2. Comparación con las respuestas anteriores: el esquema coincide con lo
+   descrito en el Paso 1; la tabla de unión no existía antes de agregar
+   Department y su relación, y producto no ganó ninguna columna nueva.
+
+3. POST /producto devuelve el producto con su id (UUID). La respuesta NO
+   incluye deparments, por el @JsonIgnore.
+
+4. POST /categoria devuelve la categoría con su id y "productos": [].
+
+5. POST /addProductoCategoria/ID_PRODUCTO/ID_CATEGORIA devuelve la categoría
+   y ahora "productos" contiene el producto.
+
+6. SELECT * FROM producto_deparments; muestra un renglón: en product_id el id
+   de la CATEGORÍA y en deparments_id el id del PRODUCTO (esto confirma que los
+   nombres de las columnas están invertidos, como se explicó en el Paso 1).
+   GET /categoria/producto/ID_PRODUCTO devuelve un arreglo con la categoría
+   "Suplementos".
